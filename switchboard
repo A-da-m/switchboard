@@ -392,15 +392,22 @@ func route(_ url: URL) {
 func run(_ path: String, _ args: [String], captureOutput: Bool = true) -> String {
     let process = Process()
     let pipe = Pipe()
+    let errorLog = FileManager.default.temporaryDirectory.appendingPathComponent("switchboard-stderr")
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = args
-    if captureOutput { process.standardOutput = pipe }
+    if captureOutput {
+        // Keep chatter (e.g. codesign's "replacing existing signature") out of the progress lines; show it on failure.
+        FileManager.default.createFile(atPath: errorLog.path, contents: nil)
+        process.standardOutput = pipe
+        process.standardError = try! FileHandle(forWritingTo: errorLog)
+    }
     try! process.run()
     let output = captureOutput ? String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) : ""
     process.waitUntilExit()
     guard process.terminationStatus == 0 else {
         print(useColor ? clearLine : "", terminator: "")
         FileHandle.standardError.write("  \(red("✗ failed:")) \(path) \(args.joined(separator: " "))\n".data(using: .utf8)!)
+        FileHandle.standardError.write((try? Data(contentsOf: errorLog)) ?? Data())
         exit(1)
     }
     return output
@@ -529,17 +536,32 @@ func openSettings(_ pane: String) {
     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:" + pane)!)
 }
 
+// Waits up to `ms` for an Enter. Uses select() and read(): macOS poll() doesn't work on /dev/tty (where
+// install.sh points stdin), and readLine() would block until a full line arrives.
+func enterPressed(within ms: Int32) -> Bool {
+    var fds = fd_set()
+    fds.fds_bits.0 = 1 << STDIN_FILENO
+    var timeout = timeval(tv_sec: 0, tv_usec: ms * 1000)
+    guard select(STDIN_FILENO + 1, &fds, nil, nil, &timeout) > 0 else { return false }
+    var buffer = [UInt8](repeating: 0, count: 256)
+    let count = read(STDIN_FILENO, &buffer, buffer.count)
+    guard count > 0 else {
+        // stdin closed: stop watching it, but keep the same pacing.
+        usleep(UInt32(ms) * 1000)
+        return false
+    }
+    return buffer[..<count].contains { $0 == 10 || $0 == 13 }
+}
+
 // Spins until `done` holds. Enter checks once more (the app's status can lag a moment) and moves on either way.
 func waitFor(_ done: () -> Bool) {
     let frames = Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
     var frame = 0
-    var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
     while !done() {
         print(clearLine + "  " + cyan(String(frames[frame % frames.count])) + " Waiting for you… " + dim("(Enter to continue)"), terminator: "")
         fflush(stdout)
         frame += 1
-        if poll(&input, 1, 120) > 0 {
-            _ = readLine()
+        if enterPressed(within: 120) {
             // Enter moved the cursor down a line; go back and replace the spinner.
             print(useColor ? "\u{1B}[1A" + clearLine : "", terminator: "")
             let deadline = Date().addingTimeInterval(1.5)
