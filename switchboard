@@ -89,6 +89,8 @@ let infoPlist = """
     <key>CFBundleName</key><string>Switchboard</string>
     <key>CFBundleExecutable</key><string>Switchboard</string>
     <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleIconName</key><string>AppIcon</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>12.0</string>
@@ -107,6 +109,45 @@ let infoPlist = """
     </dict></array>
 </dict>
 </plist>
+"""
+
+// Icon Composer (.icon) source for a Liquid Glass icon: a patch cable plugging one jack into one of three.
+let iconJSON = """
+{
+  "fill" : { "automatic-gradient" : "extended-srgb:0.32000,0.34000,0.96000,1.00000" },
+  "groups" : [
+    {
+      "layers" : [ { "image-name" : "cable.svg", "name" : "cable", "glass" : true } ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "translucency" : { "enabled" : true, "value" : 0.4 }
+    },
+    {
+      "layers" : [ { "image-name" : "jacks.svg", "name" : "jacks", "glass" : true } ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "translucency" : { "enabled" : true, "value" : 0.5 }
+    }
+  ],
+  "supported-platforms" : { "squares" : [ "macOS" ] }
+}
+"""
+
+let iconJacksSVG = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <g fill="none" stroke="#ffffff" stroke-width="46">
+    <circle cx="262" cy="512" r="90"/>
+    <circle cx="762" cy="276" r="76"/>
+    <circle cx="762" cy="512" r="76"/>
+    <circle cx="762" cy="748" r="76"/>
+  </g>
+</svg>
+"""
+
+let iconCableSVG = """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <path d="M262 512 C 520 512, 504 276, 762 276" fill="none" stroke="#ffffff" stroke-width="64" stroke-linecap="round"/>
+  <circle cx="262" cy="512" r="54" fill="#ffffff"/>
+  <circle cx="762" cy="276" r="46" fill="#ffffff"/>
+</svg>
 """
 
 // MARK: Config
@@ -372,6 +413,33 @@ func signingIdentity() -> String {
     return line?.split(separator: " ").dropFirst().first.map(String.init) ?? "-"
 }
 
+func succeeds(_ path: String, _ args: [String]) -> Bool {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = args
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    guard (try? process.run()) != nil else { return false }
+    process.waitUntilExit()
+    return process.terminationStatus == 0
+}
+
+// actool ships with Xcode, not the Command Line Tools; without it the app keeps the generic icon.
+func buildIcon(resources: String) -> Bool {
+    let fm = FileManager.default
+    let icon = fm.temporaryDirectory.appendingPathComponent("AppIcon.icon")
+    try? fm.removeItem(at: icon)
+    try! fm.createDirectory(at: icon.appendingPathComponent("Assets"), withIntermediateDirectories: true)
+    try! iconJSON.write(to: icon.appendingPathComponent("icon.json"), atomically: true, encoding: .utf8)
+    try! iconJacksSVG.write(to: icon.appendingPathComponent("Assets/jacks.svg"), atomically: true, encoding: .utf8)
+    try! iconCableSVG.write(to: icon.appendingPathComponent("Assets/cable.svg"), atomically: true, encoding: .utf8)
+    try! fm.createDirectory(atPath: resources, withIntermediateDirectories: true)
+    return succeeds("/usr/bin/xcrun", [
+        "actool", icon.path, "--compile", resources, "--platform", "macosx", "--minimum-deployment-target", "12.0",
+        "--app-icon", "AppIcon", "--output-partial-info-plist", fm.temporaryDirectory.appendingPathComponent("AppIcon.plist").path,
+    ])
+}
+
 func ensureConfig() {
     guard !FileManager.default.fileExists(atPath: configURL.path) else { return }
     try! FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -403,6 +471,17 @@ func install() {
     try! fm.copyItem(at: URL(fileURLWithPath: #filePath).resolvingSymlinksInPath(), to: source)
     task("Compiled") {
         run("/usr/bin/xcrun", ["swiftc", "-O", source.path, "-o", contents + "/MacOS/Switchboard"])
+    }
+    if useColor {
+        print("  " + dim("…") + " Icon", terminator: "")
+        fflush(stdout)
+    }
+    let builtIcon = buildIcon(resources: contents + "/Resources")
+    print(useColor ? clearLine : "", terminator: "")
+    if builtIcon {
+        ok("Icon")
+    } else {
+        warn("Icon skipped " + dim("(needs Xcode for actool)"))
     }
     let identity = signingIdentity()
     task(identity == "-" ? "Signed " + dim("(ad-hoc: permissions reset on each install)") : "Signed") {

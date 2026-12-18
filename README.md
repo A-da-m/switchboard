@@ -10,7 +10,7 @@ Switchboard becomes your default browser. Every time you click a link, it opens 
 curl -fsSL https://raw.githubusercontent.com/A-da-m/switchboard/main/install.sh | sh
 ```
 
-It checks you have macOS 12+ and Apple's Command Line Tools (and starts their install if not), puts `switchboard` in `~/.local/bin`, then opens each System Settings page you need and tells you what to click.
+It checks you have macOS 12+ and Apple's Command Line Tools (and starts their install if not), puts `switchboard` in `~/.local/bin`, then opens each System Settings page you need and tells you what to click. If you have Xcode, it also builds the Liquid Glass app icon.
 
 ## Config
 
