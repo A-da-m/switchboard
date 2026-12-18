@@ -1,0 +1,565 @@
+#!/usr/bin/env swift
+// switchboard: a default-browser stand-in that sends each link to the browser (and profile) its config picks.
+// Run `switchboard help` for commands.
+
+import AppKit
+
+let appPath = NSHomeDirectory() + "/Applications/Switchboard.app"
+let configURL = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent(".config/switchboard/config.toml")
+
+// MARK: Output
+
+// ANSI styling, off when stdout isn't a terminal or NO_COLOR is set.
+let useColor = isatty(STDOUT_FILENO) != 0 && ProcessInfo.processInfo.environment["NO_COLOR"] == nil
+
+func style(_ s: String, _ codes: String) -> String { useColor ? "\u{1B}[\(codes)m\(s)\u{1B}[0m" : s }
+func bold(_ s: String) -> String { style(s, "1") }
+func dim(_ s: String) -> String { style(s, "2") }
+func cyan(_ s: String) -> String { style(s, "36") }
+func green(_ s: String) -> String { style(s, "32") }
+func yellow(_ s: String) -> String { style(s, "33") }
+func red(_ s: String) -> String { style(s, "31") }
+
+func tilde(_ path: String) -> String {
+    path.hasPrefix(NSHomeDirectory()) ? "~" + path.dropFirst(NSHomeDirectory().count) : path
+}
+
+let clearLine = useColor ? "\r\u{1B}[2K" : "\r"
+
+func banner(_ title: String) { print("\n" + style("☎  \(title)", "1;35")) }
+func ok(_ s: String) { print("  " + green("✓") + " " + s) }
+func info(_ s: String) { print("  " + cyan("›") + " " + s) }
+func warn(_ s: String) { print("  " + yellow("⚠") + " " + s) }
+
+// Shows "label…" while work runs, then a check mark.
+func task(_ label: String, _ work: () -> Void) {
+    if useColor {
+        print("  " + dim("…") + " " + label, terminator: "")
+        fflush(stdout)
+    }
+    work()
+    print(useColor ? clearLine : "", terminator: "")
+    ok(label)
+}
+
+let help = """
+
+\(style("☎  switchboard", "1;35"))
+   \(dim("Your default browser, as a switchboard: each link goes to the browser (and profile) your config picks."))
+
+\(bold("USAGE"))
+   switchboard \(cyan("COMMAND"))
+
+\(bold("COMMANDS"))
+   \(cyan("install"))     build \(tilde(NSHomeDirectory() + "/Applications/Switchboard.app")), then run setup \(dim("(rerun after editing this file)"))
+   \(cyan("setup"))       walk through the System Settings it needs: default browser, and for Safari
+               profiles, Accessibility and Automation
+   \(cyan("config"))      open the config in $VISUAL / $EDITOR, or the default text editor
+   \(cyan("which")) URL   print where URL would go, without opening it
+   \(cyan("help"))        show this help
+
+\(bold("CONFIG"))
+   \(tilde(configURL.path))  \(dim("· read on every click"))
+
+"""
+
+let exampleConfig = """
+# First matching [[rules]] entry wins; edits apply on the next click.
+# match: a glob or list of globs. Without "/" it matches the host; with "/", host+path.
+# browser: app name ("Google Chrome") or bundle id ("com.google.Chrome").
+# profile: optional; Safari and Google Chrome only.
+
+[default]
+browser = "Safari"
+
+# [[rules]]
+# match = ["*.zoom.us", "meet.google.com"]
+# browser = "Google Chrome"
+# profile = "Work"
+
+"""
+
+let infoPlist = """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>local.switchboard</string>
+    <key>CFBundleName</key><string>Switchboard</string>
+    <key>CFBundleExecutable</key><string>Switchboard</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>12.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>Switchboard opens links in a specific Safari profile.</string>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleURLName</key><string>Web URL</string>
+        <key>CFBundleURLSchemes</key><array><string>http</string><string>https</string></array>
+    </dict></array>
+    <key>CFBundleDocumentTypes</key>
+    <array><dict>
+        <key>CFBundleTypeName</key><string>HTML document</string>
+        <key>CFBundleTypeRole</key><string>Viewer</string>
+        <key>LSItemContentTypes</key><array><string>public.html</string><string>public.xhtml</string></array>
+    </dict></array>
+</dict>
+</plist>
+"""
+
+// MARK: Config
+
+struct Target {
+    var browser: String
+    var profile: String?
+}
+
+struct Rule {
+    var patterns: [String]
+    var target: Target
+}
+
+func stripComment(_ line: Substring) -> String {
+    var inString = false
+    var escaped = false
+    for (i, c) in zip(line.indices, line) {
+        if escaped {
+            escaped = false
+        } else if c == "\\" && inString {
+            escaped = true
+        } else if c == "\"" {
+            inString.toggle()
+        } else if c == "#" && !inString {
+            return String(line[..<i])
+        }
+    }
+    return String(line)
+}
+
+func strings(in value: String) -> [String] {
+    let regex = try! NSRegularExpression(pattern: #""((?:[^"\\]|\\.)*)""#)
+    let ns = value as NSString
+    return regex.matches(in: value, range: NSRange(location: 0, length: ns.length)).map {
+        ns.substring(with: $0.range(at: 1))
+            .replacingOccurrences(of: "\\\"", with: "\"")
+            .replacingOccurrences(of: "\\\\", with: "\\")
+    }
+}
+
+// Reads the TOML subset the config needs: [default], [[rules]], and string or string-array values.
+func loadConfig() -> (rules: [Rule], fallback: Target) {
+    var fallback = Target(browser: "Safari")
+    var rules: [Rule] = []
+    guard let text = try? String(contentsOf: configURL, encoding: .utf8) else {
+        return (rules, fallback)
+    }
+    var section = ""
+    var current: [String: [String]] = [:]
+    var pendingKey: String?
+    var pendingValue = ""
+
+    func flush() {
+        guard let browser = current["browser"]?.first else { return }
+        let target = Target(browser: browser, profile: current["profile"]?.first)
+        if section == "default" {
+            fallback = target
+        } else if section == "rules" {
+            rules.append(Rule(patterns: current["match"] ?? [], target: target))
+        }
+    }
+
+    for raw in text.split(whereSeparator: \.isNewline) {
+        let line = stripComment(raw).trimmingCharacters(in: .whitespaces)
+        if line.isEmpty { continue }
+        if let key = pendingKey {
+            pendingValue += " " + line
+            if line.contains("]") {
+                current[key] = strings(in: pendingValue)
+                pendingKey = nil
+            }
+            continue
+        }
+        if line.hasPrefix("[") {
+            flush()
+            current = [:]
+            section = line.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+            continue
+        }
+        guard let eq = line.firstIndex(of: "=") else { continue }
+        let key = line[..<eq].trimmingCharacters(in: .whitespaces)
+        let value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+        if value.hasPrefix("[") && !value.contains("]") {
+            pendingKey = key
+            pendingValue = value
+        } else {
+            current[key] = strings(in: value)
+        }
+    }
+    flush()
+    return (rules, fallback)
+}
+
+// A pattern without "/" globs the host; with one, host+path.
+func matches(_ pattern: String, _ url: URL) -> Bool {
+    let pattern = pattern.lowercased()
+    let host = url.host?.lowercased() ?? ""
+    let subject = pattern.contains("/") ? (host + url.path).lowercased() : host
+    return fnmatch(pattern, subject, 0) == 0
+}
+
+func resolveTarget(for url: URL) -> Target {
+    let (rules, fallback) = loadConfig()
+    return rules.first { $0.patterns.contains { matches($0, url) } }?.target ?? fallback
+}
+
+// MARK: Opening
+
+func appURL(for browser: String) -> URL? {
+    if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser) {
+        return url
+    }
+    let name = browser.hasSuffix(".app") ? browser : browser + ".app"
+    for dir in ["/Applications", NSHomeDirectory() + "/Applications", "/System/Applications"] {
+        let url = URL(fileURLWithPath: dir).appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: url.path) { return url }
+    }
+    return nil
+}
+
+func quoted(_ s: String) -> String {
+    "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+}
+
+func appleScript(_ source: String) -> NSAppleEventDescriptor? {
+    var error: NSDictionary?
+    let result = NSAppleScript(source: source)?.executeAndReturnError(&error)
+    if let error {
+        NSLog("switchboard: AppleScript failed: %@", error)
+        return nil
+    }
+    return result
+}
+
+func axChildren(_ element: AXUIElement) -> [AXUIElement] {
+    var value: CFTypeRef?
+    AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value)
+    return value as? [AXUIElement] ?? []
+}
+
+func axTitle(_ element: AXUIElement) -> String? {
+    var value: CFTypeRef?
+    AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &value)
+    return value as? String
+}
+
+// Nil until Switchboard may control Safari (Accessibility, or "Choose Apps" > Safari on macOS 27.3+).
+func safariMenuBar() -> AXUIElement? {
+    guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").first?.processIdentifier
+    else { return nil }
+    var bar: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXMenuBarAttribute as CFString, &bar) == .success
+    else { return nil }
+    return (bar as! AXUIElement)
+}
+
+// Walks menu titles from the menu bar (each item's first child is its menu) and presses the last one.
+func pressSafariMenu(_ titles: [String]) -> Bool {
+    guard var element = safariMenuBar() else { return false }
+    for (i, title) in titles.enumerated() {
+        guard let item = axChildren(element).first(where: { axTitle($0) == title }) else { return false }
+        if i == titles.count - 1 {
+            return AXUIElementPerformAction(item, kAXPressAction as CFString) == .success
+        }
+        guard let menu = axChildren(item).first else { return false }
+        element = menu
+    }
+    return false
+}
+
+// Safari has no API for profiles, so press File > New Window > New PROFILE Window, then load the URL there.
+// Talks to Safari only: its menu through the Accessibility API, its tabs through AppleScript (Automation).
+func openInSafariProfile(_ url: URL, profile: String) -> Bool {
+    guard let windowCount = appleScript("tell application \"Safari\"\nactivate\ncount of windows\nend tell")?.int32Value
+    else { return false }
+    guard pressSafariMenu(["File", "New Window", "New \(profile) Window"]) else {
+        NSLog("switchboard: couldn't press File > New Window > New %@ Window in Safari", profile)
+        return false
+    }
+    return appleScript("""
+    tell application "Safari"
+        repeat 100 times
+            if (count of windows) > \(windowCount) then exit repeat
+            delay 0.02
+        end repeat
+        set URL of current tab of window 1 to \(quoted(url.absoluteString))
+    end tell
+    """) != nil
+}
+
+// Accepts a profile's display name ("Work") or its directory name ("Profile 1").
+func chromeProfileDirectory(_ profile: String) -> String {
+    let base = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Google/Chrome")
+    if FileManager.default.fileExists(atPath: base.appendingPathComponent(profile).path) {
+        return profile
+    }
+    guard let data = try? Data(contentsOf: base.appendingPathComponent("Local State")),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let cache = (json["profile"] as? [String: Any])?["info_cache"] as? [String: [String: Any]]
+    else { return profile }
+    let match = cache.first { ($0.value["name"] as? String)?.caseInsensitiveCompare(profile) == .orderedSame }
+    return match?.key ?? profile
+}
+
+// OpenConfiguration.arguments is dropped when Chrome is already running; `open -na` hands them to it.
+func openInChromeProfile(_ url: URL, app: URL, profile: String) {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    process.arguments = ["-na", app.path, "--args", "--profile-directory=\(chromeProfileDirectory(profile))", url.absoluteString]
+    do {
+        try process.run()
+    } catch {
+        NSLog("switchboard: Chrome profile %@ failed: %@", profile, error.localizedDescription)
+        NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+    }
+}
+
+func route(_ url: URL) {
+    let target = resolveTarget(for: url)
+    guard let app = appURL(for: target.browser) ?? appURL(for: "com.apple.Safari"),
+          app.standardizedFileURL != Bundle.main.bundleURL.standardizedFileURL
+    else {
+        NSLog("switchboard: no usable browser for %@ (wanted %@)", url.absoluteString, target.browser)
+        return
+    }
+    let bundleID = Bundle(url: app)?.bundleIdentifier
+    if let profile = target.profile, bundleID == "com.google.Chrome" {
+        openInChromeProfile(url, app: app, profile: profile)
+        return
+    }
+    if let profile = target.profile, bundleID == "com.apple.Safari", openInSafariProfile(url, profile: profile) {
+        return
+    }
+    NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+}
+
+// MARK: Install
+
+@discardableResult
+func run(_ path: String, _ args: [String], captureOutput: Bool = true) -> String {
+    let process = Process()
+    let pipe = Pipe()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = args
+    if captureOutput { process.standardOutput = pipe }
+    try! process.run()
+    let output = captureOutput ? String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self) : ""
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else {
+        print(useColor ? clearLine : "", terminator: "")
+        FileHandle.standardError.write("  \(red("✗ failed:")) \(path) \(args.joined(separator: " "))\n".data(using: .utf8)!)
+        exit(1)
+    }
+    return output
+}
+
+// An Apple Development identity keeps the Accessibility/Automation grants across reinstalls; ad-hoc signing resets them.
+func signingIdentity() -> String {
+    let identities = run("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"])
+    let line = identities.split(separator: "\n").first { $0.contains("\"Apple Development:") }
+    return line?.split(separator: " ").dropFirst().first.map(String.init) ?? "-"
+}
+
+func ensureConfig() {
+    guard !FileManager.default.fileExists(atPath: configURL.path) else { return }
+    try! FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try! exampleConfig.write(to: configURL, atomically: true, encoding: .utf8)
+    ok("Created " + cyan(tilde(configURL.path)))
+}
+
+// $EDITOR may carry flags ("code -w"), so let the shell split it; the editor inherits this terminal.
+func editConfig() {
+    ensureConfig()
+    let env = ProcessInfo.processInfo.environment
+    guard let editor = [env["VISUAL"], env["EDITOR"]].compactMap({ $0 }).first(where: { !$0.isEmpty }) else {
+        run("/usr/bin/open", ["-t", configURL.path])
+        return
+    }
+    run("/bin/sh", ["-c", editor + " \"$1\"", "sh", configURL.path], captureOutput: false)
+}
+
+func install() {
+    let fm = FileManager.default
+    let contents = appPath + "/Contents"
+    banner("Installing Switchboard")
+    try! fm.createDirectory(atPath: contents + "/MacOS", withIntermediateDirectories: true)
+    try! infoPlist.write(toFile: contents + "/Info.plist", atomically: true, encoding: .utf8)
+
+    // swiftc only compiles files ending in .swift.
+    let source = fm.temporaryDirectory.appendingPathComponent("switchboard.swift")
+    try? fm.removeItem(at: source)
+    try! fm.copyItem(at: URL(fileURLWithPath: #filePath).resolvingSymlinksInPath(), to: source)
+    task("Compiled") {
+        run("/usr/bin/xcrun", ["swiftc", "-O", source.path, "-o", contents + "/MacOS/Switchboard"])
+    }
+    let identity = signingIdentity()
+    task(identity == "-" ? "Signed " + dim("(ad-hoc: permissions reset on each install)") : "Signed") {
+        run("/usr/bin/codesign", ["--force", "--sign", identity, appPath])
+    }
+    task("Registered " + cyan(tilde(appPath))) {
+        run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", ["-f", appPath])
+    }
+    ensureConfig()
+    // The running copy keeps the old binary until it quits.
+    _ = try? Process.run(URL(fileURLWithPath: "/usr/bin/pkill"), arguments: ["-x", "Switchboard"])
+    setup()
+}
+
+// MARK: Setup
+
+// The installed app reports permission progress here, since only it can see its own grants.
+let setupStatusURL = FileManager.default.temporaryDirectory.appendingPathComponent("switchboard-setup")
+
+func setupStatus() -> String {
+    (try? String(contentsOf: setupStatusURL, encoding: .utf8)) ?? ""
+}
+
+func isDefaultBrowser() -> Bool {
+    let current = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.com")!)
+    return current?.standardizedFileURL == URL(fileURLWithPath: appPath).standardizedFileURL
+}
+
+func usesSafariProfile() -> Bool {
+    let (rules, fallback) = loadConfig()
+    return ([fallback] + rules.map(\.target)).contains {
+        $0.profile != nil && ["safari", "com.apple.safari"].contains($0.browser.lowercased())
+    }
+}
+
+func openSettings(_ pane: String) {
+    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:" + pane)!)
+}
+
+// Spins until `done` holds, or until the user presses Enter to move on.
+func waitFor(_ done: () -> Bool) {
+    let frames = Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+    var frame = 0
+    var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+    while !done() {
+        print(clearLine + "  " + cyan(String(frames[frame % frames.count])) + " Waiting for you… " + dim("(Enter to skip)"), terminator: "")
+        fflush(stdout)
+        frame += 1
+        if poll(&input, 1, 120) > 0 {
+            _ = readLine()
+            // Enter moved the cursor down a line; go back and replace the spinner.
+            print(useColor ? "\u{1B}[1A" + clearLine : "", terminator: "")
+            print("  " + yellow("↷") + " Skipped")
+            return
+        }
+    }
+    print(clearLine, terminator: "")
+    ok("Done")
+}
+
+func step(_ n: Int, of total: Int, _ title: String) {
+    print("\n" + style(" \(n)/\(total) ", "1;30;46") + " " + bold(title))
+}
+
+func setup() {
+    guard isatty(STDIN_FILENO) != 0 else {
+        info("Run " + cyan("switchboard setup") + " in a terminal to finish setting up.")
+        return
+    }
+    let safariSteps = usesSafariProfile()
+    let total = safariSteps ? 3 : 1
+    banner("Setting up Switchboard")
+
+    step(1, of: total, "Default browser")
+    if isDefaultBrowser() {
+        ok("Already your default browser")
+    } else {
+        info("In " + bold("Desktop & Dock") + ", set " + bold("Default web browser") + " to " + bold("Switchboard") + ".")
+        openSettings("com.apple.Desktop-Settings.extension")
+        waitFor(isDefaultBrowser)
+    }
+
+    guard safariSteps else {
+        print("\n" + green(bold("✓ All set.")) + " " + dim("Add a Safari profile later? Run switchboard setup again.") + "\n")
+        return
+    }
+
+    step(2, of: total, "Pressing Safari's profile menu")
+    info("Turn on " + bold("Switchboard") + ". When asked, click " + bold("Choose Apps") + " and pick only " + bold("Safari") + ".")
+    warn("Don't click " + bold("Override System Protections") + ": it hands over your whole Mac, and isn't needed.")
+    try? FileManager.default.removeItem(at: setupStatusURL)
+    run("/usr/bin/open", ["-n", "-g", appPath, "--args", "--setup-permissions"])
+    openSettings("com.apple.preference.security?Privacy_Accessibility")
+    waitFor { !setupStatus().isEmpty }
+
+    step(3, of: total, "Opening links in Safari")
+    info("Click " + bold("Allow") + " when asked to let Switchboard control " + bold("Safari") + ".")
+    waitFor { setupStatus().hasPrefix("done") }
+    if setupStatus().contains("error") {
+        warn("It was denied: turn on " + bold("Switchboard › Safari") + " in Privacy & Security › Automation.")
+    }
+
+    print("\n" + green(bold("✓ All set.")) + " Try it: " + cyan("open https://example.com") + "\n")
+}
+
+// Runs inside the app: wait for Accessibility, then trigger the Automation prompts so the first real click works.
+func setupPermissions() {
+    let fm = FileManager.default
+    let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+    // Asking once adds the app to the list, so the user only has to flip its switch.
+    _ = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
+    // A Safari-only grant may leave AXIsProcessTrusted() false, so check by reading Safari's menu bar instead.
+    if let safari = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Safari") {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        NSWorkspace.shared.openApplication(at: safari, configuration: config)
+    }
+    let deadline = Date().addingTimeInterval(600)
+    while safariMenuBar() == nil {
+        guard Date() < deadline else { exit(1) }
+        Thread.sleep(forTimeInterval: 0.5)
+    }
+    fm.createFile(atPath: setupStatusURL.path, contents: Data("accessibility".utf8))
+
+    let allowed = appleScript("tell application \"Safari\" to count windows") != nil
+    fm.createFile(atPath: setupStatusURL.path, contents: Data((allowed ? "done" : "done error").utf8))
+    exit(0)
+}
+
+// MARK: Main
+
+class AppDelegate: NSObject, NSApplicationDelegate {
+    func application(_ application: NSApplication, open urls: [URL]) {
+        urls.forEach(route)
+    }
+}
+
+let args = Array(CommandLine.arguments.dropFirst())
+if Bundle.main.bundleIdentifier == "local.switchboard" {
+    if args.contains("--setup-permissions") { setupPermissions() }
+    let app = NSApplication.shared
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.setActivationPolicy(.accessory)
+    app.run()
+} else if args.first == "install" {
+    install()
+} else if args.first == "setup" {
+    setup()
+} else if args.first == "config" {
+    editConfig()
+} else if args.first == "which", args.count == 2, let url = URL(string: args[1]) {
+    let target = resolveTarget(for: url)
+    print(dim(args[1]) + " " + cyan("→") + " " + bold(target.browser) + (target.profile.map { dim(" · profile ") + $0 } ?? ""))
+} else if ["help", "-h", "--help"].contains(args.first ?? "") {
+    print(help)
+} else {
+    FileHandle.standardError.write((help + "\n").data(using: .utf8)!)
+    exit(2)
+}
