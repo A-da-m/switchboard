@@ -505,9 +505,17 @@ func setupStatus() -> String {
     (try? String(contentsOf: setupStatusURL, encoding: .utf8)) ?? ""
 }
 
+// NSWorkspace caches the default handler per process, so read Launch Services' prefs file, which updates right away.
 func isDefaultBrowser() -> Bool {
-    let current = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.com")!)
-    return current?.standardizedFileURL == URL(fileURLWithPath: appPath).standardizedFileURL
+    let prefs = NSHomeDirectory() + "/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"
+    guard let data = FileManager.default.contents(atPath: prefs),
+          let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+          let handlers = plist["LSHandlers"] as? [[String: Any]]
+    else { return false }
+    return handlers.contains {
+        ($0["LSHandlerURLScheme"] as? String) == "https"
+            && ($0["LSHandlerRoleAll"] as? String)?.lowercased() == "local.switchboard"
+    }
 }
 
 func usesSafariProfile() -> Bool {
@@ -521,20 +529,28 @@ func openSettings(_ pane: String) {
     NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:" + pane)!)
 }
 
-// Spins until `done` holds, or until the user presses Enter to move on.
+// Spins until `done` holds. Enter checks once more (the app's status can lag a moment) and moves on either way.
 func waitFor(_ done: () -> Bool) {
     let frames = Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
     var frame = 0
     var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
     while !done() {
-        print(clearLine + "  " + cyan(String(frames[frame % frames.count])) + " Waiting for you… " + dim("(Enter to skip)"), terminator: "")
+        print(clearLine + "  " + cyan(String(frames[frame % frames.count])) + " Waiting for you… " + dim("(Enter to continue)"), terminator: "")
         fflush(stdout)
         frame += 1
         if poll(&input, 1, 120) > 0 {
             _ = readLine()
             // Enter moved the cursor down a line; go back and replace the spinner.
             print(useColor ? "\u{1B}[1A" + clearLine : "", terminator: "")
-            print("  " + yellow("↷") + " Skipped")
+            let deadline = Date().addingTimeInterval(1.5)
+            while !done() && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            if done() {
+                ok("Done")
+            } else {
+                print("  " + yellow("↷") + " Skipped " + dim("(not detected yet)"))
+            }
             return
         }
     }
