@@ -46,7 +46,7 @@ switchboard help        show help
 
 ## Safari profiles
 
-Safari doesn't let other apps pick a profile, so Switchboard clicks **File › New Window › New Work Window** for you. That needs two permissions:
+Safari doesn't let other apps pick a profile, so if a Work window is already open on your current Space, Switchboard adds a tab to it. Otherwise it clicks **File › New Window › New Work Window** for you. That needs two permissions:
 
 - **Accessibility**: click **Choose Apps** and pick **Safari**. Don't pick **Override System Protections**. Switchboard doesn't need it.
 - **Automation**: click **Allow** when it asks to control Safari.
